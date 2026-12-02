@@ -94,3 +94,49 @@ class ScheduleRow(BaseModel):
     status: str
     air_utc: datetime
     local_date: date | None
+
+
+class RecheckRequest(BaseModel):
+    """Re-run the whole-station self-check, optionally against another tz db."""
+
+    tz_path: str | None = Field(
+        default=None,
+        description=(
+            "Compiled zoneinfo directory to validate instead of the active one "
+            "(colon-separated, like PYTHONTZPATH). Omit to re-check with the "
+            "active timezone source."
+        ),
+    )
+
+
+class ConflictEpisode(BaseModel):
+    show_id: int
+    show_name: str | None
+    episode_no: int
+    status: str
+    air_utc: datetime
+
+
+class ConflictGroup(BaseModel):
+    air_utc: datetime
+    episodes: list[ConflictEpisode]
+
+
+class RecheckOut(BaseModel):
+    """Result of a whole-station check.
+
+    ``applied`` is true only when the check passed and the materialised table
+    was replaced atomically (and the active timezone source now matches the
+    checked one).  A failed check leaves both the old table and the old active
+    source in place, reporting exactly which shows/episodes/instants collide.
+    """
+
+    phase: str
+    applied: bool
+    message: str | None = None
+    checked_tz_path: str | None = None
+    checked_tz_version: str | None = None
+    active_tz_path: list[str] | None = None
+    tz_version: str | None = None
+    shows: int | None = None
+    conflicts: list[ConflictGroup] = []

@@ -16,6 +16,9 @@ Design notes
 
 from __future__ import annotations
 
+import os
+import zoneinfo
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -39,13 +42,156 @@ STATUS_SKIPPED = "skipped"          # regular local time vanished in a DST gap
 
 
 def get_timezone(name: str) -> ZoneInfo:
-    """Return a ZoneInfo for an IANA name, raising ValueError if unknown."""
+    """Return a ZoneInfo for an IANA name, raising ValueError if unknown.
+
+    When ``RADIO_TZPATH`` is configured it is *authoritative*: the zone file is
+    loaded from that directory directly (``ZoneInfo.from_file``), so a missing
+    or corrupt file is an error instead of silently falling back to the tzdata
+    wheel.  Without it, the interpreter's normal search path (system zoneinfo
+    or the bundled ``tzdata`` wheel) is used.
+    """
     if not isinstance(name, str) or not name:
         raise ValueError("timezone must be a non-empty IANA timezone name")
+    explicit = _explicit_tzpath()
+    if explicit:
+        return _load_from_explicit(name, explicit)
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError) as exc:  # pragma: no cover - defensive
         raise ValueError(f"unknown IANA timezone: {name!r}") from exc
+
+
+_explicit_cache: dict[tuple[tuple[str, ...], str], ZoneInfo] = {}
+# Tests / the verification endpoint can force one build to use an alternate
+# compiled zoneinfo directory without touching process-wide state.
+_tzpath_override: ContextVar[tuple[str, ...] | None] = ContextVar(
+    "radio_tzpath_override", default=None
+)
+
+
+def timezone_override(paths: tuple[str, ...] | None = None):
+    """Context manager: build with ``paths`` instead of the active source."""
+    if paths is None:
+        raw = os.environ.get("RADIO_TZPATH", "")
+        paths = tuple(p for p in raw.split(os.pathsep) if p)
+    return _override_ctx(paths)
+
+
+class _override_ctx:
+    def __init__(self, paths: tuple[str, ...]):
+        self._paths = paths
+        self._token = None
+
+    def __enter__(self):
+        self._token = _tzpath_override.set(self._paths)
+        return self._paths
+
+    def __exit__(self, *exc):
+        _tzpath_override.reset(self._token)
+        return False
+
+
+def _explicit_tzpath() -> tuple[str, ...]:
+    override = _tzpath_override.get()
+    if override is not None:
+        return override
+    return configured_tzpath()
+
+
+def _valid_tz_name(name: str) -> bool:
+    return (
+        name not in (".", "..")
+        and not name.startswith("/")
+        and ".." not in name.split("/")
+        and all(part not in ("", ".", "..") for part in name.split("/"))
+    )
+
+
+def _load_from_explicit(name: str, paths: tuple[str, ...]) -> ZoneInfo:
+    if not _valid_tz_name(name):
+        raise ValueError(f"unknown IANA timezone: {name!r}")
+    key = (paths, name)
+    cached = _explicit_cache.get(key)
+    if cached is not None:
+        return cached
+    for base in paths:
+        candidate = os.path.join(base, name)
+        if not os.path.isfile(candidate):
+            continue
+        try:
+            with open(candidate, "rb") as fh:
+                zone = ZoneInfo.from_file(fh, key=name)
+        except (OSError, ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError(
+                f"timezone data for {name!r} is not readable in {base!r}: {exc}"
+            ) from exc
+        _explicit_cache[key] = zone
+        return zone
+    raise ValueError(
+        f"timezone data unavailable for {name!r} under RADIO_TZPATH "
+        f"({os.pathsep.join(paths)})"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Timezone database selection
+#
+# The image ships IANA data from the ``tzdata`` wheel.  Deployments may point
+# ``RADIO_TZPATH`` at another compiled zoneinfo directory (e.g. an updated
+# tzdata release) without rebuilding.  The variable is a colon-separated list
+# tried in order, exactly like ``PYTHONTZPATH``; when unset, the interpreter's
+# default search path (TZPATH, built from the tzdata wheel / system zoneinfo)
+# is used.  ZoneInfo caches lookups, so switching sources clears that cache.
+# ``active_tzpath()`` is what /health and the startup self-check report.
+# --------------------------------------------------------------------------- #
+
+
+def configured_tzpath() -> tuple[str, ...]:
+    raw = os.environ.get("RADIO_TZPATH", "")
+    return tuple(p for p in raw.split(os.pathsep) if p)
+
+
+def apply_tzpath(paths: tuple[str, ...] | None = None) -> tuple[str, ...]:
+    """Select the timezone source and drop all cached ZoneInfo objects.
+
+    ``paths=None`` re-reads ``RADIO_TZPATH``; when unset, the interpreter's
+    default search path is restored (``reset_tzpath(None)``).
+    """
+    chosen = configured_tzpath() if paths is None else tuple(paths)
+    zoneinfo.reset_tzpath(list(chosen) if chosen else None)
+    zoneinfo.ZoneInfo.clear_cache()
+    _explicit_cache.clear()
+    return active_tzpath()
+
+
+def active_tzpath() -> tuple[str, ...]:
+    explicit = _explicit_tzpath()
+    return explicit or tuple(zoneinfo.TZPATH)
+
+
+def tzdata_version() -> str | None:
+    """Best-effort tzdata release string of the active database.
+
+    Reads the ``tzdata.zi`` header (``# version 2024a``) from the active
+    directories when present, otherwise the bundled ``tzdata`` wheel version.
+    ``None`` when neither is available.
+    """
+    for base in active_tzpath():
+        try:
+            with open(os.path.join(base, "tzdata.zi"), encoding="utf-8") as fh:
+                first = fh.readline().strip()
+            if first.startswith("# version "):
+                return first.split("version", 1)[1].strip()
+        except OSError:
+            continue
+    if not _explicit_tzpath():
+        try:
+            import importlib.metadata
+
+            return importlib.metadata.version("tzdata")
+        except Exception:  # pragma: no cover - metadata missing in slim images
+            pass
+    return None
 
 
 def monday_of(day: date) -> date:

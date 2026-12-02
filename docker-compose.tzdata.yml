@@ -1,0 +1,14 @@
+# Optional override: use an externally supplied compiled IANA directory
+# instead of the tzdata wheel bundled in the image, e.g.
+#
+#   RADIO_TZDIR=./tzdata docker compose -f docker-compose.yml \
+#       -f docker-compose.tzdata.yml up -d
+#
+# The directory must contain compiled zone files (America/New_York,
+# Europe/Berlin, ...), as produced by `zic -d`.
+services:
+  radio:
+    environment:
+      RADIO_TZPATH: /tzdata
+    volumes:
+      - ${RADIO_TZDIR:-./tzdata}:/tzdata:ro

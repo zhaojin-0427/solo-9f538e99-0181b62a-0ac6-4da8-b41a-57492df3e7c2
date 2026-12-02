@@ -8,10 +8,19 @@ services:
     environment:
       RADIO_DB_PATH: /data/radio.db
       RADIO_SEED: "1"            # seed demo data only while the DB is empty
+      # Run the whole-station timezone self-check before serving (default) or
+      # in the background while the old table stays queryable:
+      #   RADIO_STARTUP_CHECK: background
+      # Optional: use an externally supplied compiled IANA directory instead
+      # of the tzdata wheel bundled in the image (see the bind mount below).
+      # RADIO_TZPATH: /tzdata
     volumes:
       - radio-data:/data
+      # To run against an external tz database without editing this file:
+      #   RADIO_TZDIR=./tzdata docker compose \
+      #       -f docker-compose.yml -f docker-compose.tzdata.yml up -d
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      test: ["CMD", "python", "-c", "import json,sys,urllib.request; body=json.load(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)); sys.exit(0 if body.get('status')=='ok' else 1)"]
       interval: 10s
       timeout: 3s
       retries: 5
